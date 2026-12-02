@@ -1,12 +1,17 @@
 module Main where
 import qualified Append4 as A
+import qualified Append4.Convert as C
+import qualified Append4.Flat as F
+import qualified Append4.KV as N
+import qualified Append4.LMDB as L
 import Control.Concurrent
 import Control.Concurrent.Async
 import Control.Exception
 import Control.Monad
 import Data.Aeson
+import qualified Data.Aeson.Key as K
 import qualified Data.ByteString as B
-import qualified Data.ByteString.Lazy.Char8 as L
+import qualified Data.ByteString.Lazy.Char8 as BL
 import Data.IORef
 import qualified Data.Map.Strict as M
 import Data.Maybe
@@ -15,7 +20,8 @@ import GHC.Clock
 import System.Directory
 import System.Environment
 import System.FilePath
-import System.IO (hFlush, stdout)
+import System.Info (os)
+import System.IO (IOMode(ReadWriteMode), hFlush, hSetFileSize, stdout, withFile)
 import System.Timeout
 
 main :: IO ()
@@ -24,7 +30,8 @@ main = do
  createDirectoryIfMissing True root
  let path = root </> "store.lmdb"
  case mode of
-  "checks" -> checks path >>= L.putStrLn . encode
+  "checks" -> checks path >>= BL.putStrLn . encode
+  "capacity" -> capacity path >>= BL.putStrLn . encode
   "write" -> do
    store <- A.openStore path
    A.putValue store "role" (String "assistant")
@@ -40,8 +47,8 @@ main = do
     forever (threadDelay 1000000)
   "recover" -> bracket (A.openStore path) A.closeStore $ \store -> do
    snap <- A.readSnapshot store
-   L.putStrLn (encode (object ["version" .= A.version snap,"role" .= M.lookup "role" (A.entries snap)]))
-  "load" -> loadCheck path >>= L.putStrLn . encode
+   BL.putStrLn (encode (object ["version" .= A.version snap,"role" .= M.lookup "role" (A.entries snap)]))
+  "load" -> loadCheck path >>= BL.putStrLn . encode
   _ -> fail "Unknown fixture mode"
 
 rejected :: IO a -> IO Bool
@@ -158,6 +165,8 @@ checks path = do
  grew <- A.getValue growth "large"
  runCount <- readIORef runs
  A.closeStore growth
+ grown <- offlineUsage (path<.>"growth")
+ regrown <- replicateM 2 $ bracket (A.openStoreWith small { A.maximumMapBytes = 8*1024*1024 } (path<.>"growth")) A.closeStore A.mapCapacity
  let ephemeral = A.defaultOptions { A.historyPolicy = A.CurrentOnly, A.initialMapBytes = 1024*1024, A.maximumMapBytes = 8*1024*1024 }
  transient <- A.openStoreWith ephemeral (path<.>"transient")
  forM_ [1..80 :: Int] $ \i -> do
@@ -191,7 +200,8 @@ checks path = do
   , "recovery" .= (M.lookup "first" (A.entries recovered)==Just (Bool True) && M.lookup "receipts/request" (A.entries recovered)==Just (String "done"))
   , "immutableBackupRead" .= (offline==Just (String "closed") && backupBefore==backupAfter && not offlineLock && not nativeLock)
   , "failedCommit" .= (failed && admissionFailed && closeFailed && M.null (A.entries intact))
-  , "mapGrowth" .= (grew==Just (String (T.replicate 200000 "y")) && runCount==1)
+  , "mapGrowth" .= (grew==Just (String (T.replicate 200000 "y")) && runCount==1
+     && regrown==replicate 2 (L.capacityFor (limits 131072 (8*mib)) (L.used grown)))
   , "boundedTransientStorage" .= (null retained && isNothing old && isNothing live && transientBytes<2*1024*1024)
   , "historyPolicy" .= policyRejected
   , "legacyRejected" .= legacyRejected
@@ -205,3 +215,75 @@ loadCheck path = bracket (A.openStoreWith A.defaultOptions { A.historyPolicy = A
  end <- getMonotonicTimeNSec
  rows <- A.values store ""
  pure (object ["commits" .= length rows,"seconds" .= ((fromIntegral (end-start) / 1000000000) :: Double)])
+
+mib :: Integer
+mib = 1024*1024
+
+size :: Integer -> L.Bytes
+size = L.Bytes
+
+limits :: Integer -> Integer -> L.MapLimits
+limits initial ceiling = L.MapLimits (size initial) (size ceiling)
+pad :: FilePath -> Integer -> IO ()
+pad path bytes = withFile path ReadWriteMode (`hSetFileSize` bytes)
+offlineUsage :: FilePath -> IO L.Usage
+offlineUsage path = bracket (L.openOffline path) L.close L.usage
+
+capacity :: FilePath -> IO Value
+capacity path = do
+ let kv = path<.>"kv"; v2 = path<.>"v2"
+ bracket (N.openStore kv) N.closeStore $ \s -> forM_ ["a","b","c"] $ \k -> N.putValue s k (F.TextAtom k)
+ pad kv (256*mib)
+ kvCapacities <- replicateM 5 (bracket (N.openStore kv) N.closeStore N.mapCapacity)
+ bracket (A.openStore v2) A.closeStore $ \s -> forM_ ["a","b","c"] $ \k -> A.putValue s k (String k)
+ pad v2 (256*mib)
+ storeCapacities <- replicateM 5 (bracket (A.openStore v2) A.closeStore A.mapCapacity)
+ let source = path<.>"source"
+ bracket (A.openStore source) A.closeStore $ \s -> A.putValue s "role" (String "assistant")
+ pad source (64*mib)
+ C.convert N.defaultOptions source (path<.>"converted")
+ converted <- offlineUsage (path<.>"converted")
+ let bulk = path<.>"bulk"
+     small = N.defaultOptions { N.initialMapBytes = 131072, N.maximumMapBytes = 64*mib }
+     rows = M.fromList [(T.pack ("row/"++show i),T.replicate 100000 (T.pack (show (i `mod` 10)))) | i <- [1..40 :: Int]]
+ bracket (A.openStore bulk) A.closeStore $ \s -> forM_ (M.toList rows) $ \(k,v) -> A.putValue s k (String v)
+ C.convert small bulk (path<.>"bulk-converted")
+ bulkRows <- N.offlineValues (path<.>"bulk-converted") "row/"
+ let legacy = path<.>"legacy"
+     document = object [K.fromString ("field"++show i) .= i | i <- [1..20000 :: Int]]
+ bracket (L.open legacy (size (64*mib))) L.close $ \env -> L.write env $ \txn -> do
+  [state,_,_,_,meta] <- mapM (F.open True txn) ["state","receipts","expiry","audit","metadata"]
+  F.putValue txn state "document" document
+  F.putValue txn meta "format" (toJSON ("append4-lmdb-1" :: T.Text,"KeepHistory" :: T.Text))
+ legacyStart <- L.conversionCapacity (limits 131072 (64*mib)) . L.used <$> offlineUsage legacy
+ A.convertLegacyStorage A.defaultOptions { A.initialMapBytes = 131072, A.maximumMapBytes = 64*mib } legacy (path<.>"typed")
+ legacyEnd <- L.mapped <$> offlineUsage (path<.>"typed")
+ legacyDocument <- A.getOfflineValue (path<.>"typed") "document"
+ windows <- if os /= "mingw32" then pure True else do
+  let w = path<.>"windows"
+  cycles <- forM [1..10 :: Int] $ \i -> do
+   s <- N.openStore w
+   N.putValue s (T.pack (show i)) (F.TextAtom "x")
+   mapped <- N.mapCapacity s
+   N.closeStore s
+   (,) mapped . size <$> getFileSize w
+  pad w (256*mib)
+  bracket (N.openStore w) N.closeStore (const (pure ()))
+  shrunk <- getFileSize w
+  pad w (256*mib)
+  kept <- bracket (L.openOffline w) L.close $ \_ ->
+   bracket (L.openSized w (limits (16*mib) (64*1024*mib))) (L.close . fst) (pure . snd)
+  healed <- bracket (N.openStore w) N.closeStore N.mapCapacity
+  let steady = all (\(mapped,file) -> mapped==file && file==size (16*mib)) cycles
+      shrinks = shrunk==16*mib && healed==size (16*mib)
+      keptWhileMapped = kept==size (256*mib)
+  pure (steady && shrinks && keptWhileMapped)
+ pure $ object
+  [ "reopenStable" .= (kvCapacities==replicate 5 (size (16*mib)) && storeCapacities==replicate 5 (size (16*mib)))
+  , "convertCapacity" .= (L.mapped converted==size (16*mib) && L.conversionCapacity (limits (16*mib) (64*1024*mib)) (size (10*mib))==size (40*mib)
+     && L.conversionCapacity (limits 131072 (64*mib)) (size (100*mib))==size (64*mib) && L.capacityFor (limits 131072 (8*mib)) (size (300*1024))==size mib)
+  , "bulkGrowth" .= (M.fromList bulkRows==M.map F.TextAtom rows && legacyEnd>legacyStart && legacyDocument==Just document)
+  , "windowsFileSize" .= windows
+  , "observed" .= object ["kvCapacities" .= map L.byteCount kvCapacities,"storeCapacities" .= map L.byteCount storeCapacities
+     ,"convertedMapBytes" .= L.byteCount (L.mapped converted),"legacyStart" .= L.byteCount legacyStart,"legacyEnd" .= L.byteCount legacyEnd]
+  ]

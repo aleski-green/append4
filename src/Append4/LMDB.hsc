@@ -4,14 +4,20 @@
 module Append4.LMDB where
 
 #include "lmdb.h"
+#ifdef mingw32_HOST_OS
+#include <windows.h>
+#endif
 
+import Control.Concurrent.STM (TVar, atomically, modifyTVar', readTVar, retry)
 import Control.Exception
 import Control.Monad
 import qualified Data.ByteString as B
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Foreign
+import Data.IORef
 import Foreign.C
+import System.Directory
 
 data Environment
 data Transaction
@@ -22,6 +28,12 @@ type DB = CUInt
 
 data Error = Error CInt String deriving Show
 instance Exception Error
+data EnvInfo
+data EnvStat
+newtype Bytes = Bytes { byteCount :: Integer } deriving (Eq, Ord, Show)
+data MapLimits = MapLimits { initialMap :: Bytes, ceilingMap :: Bytes }
+data Usage = Usage { mapped :: Bytes, used :: Bytes } deriving (Eq, Show)
+data ReaderGate = ReaderGate { resizing :: Bool, active :: Int }
 
 foreign import ccall unsafe "mdb_env_create" envCreate :: Ptr Env -> IO CInt
 foreign import ccall safe "mdb_env_open" envOpen :: Env -> CString -> CUInt -> CUInt -> IO CInt
@@ -29,6 +41,8 @@ foreign import ccall safe "mdb_env_close" close :: Env -> IO ()
 foreign import ccall unsafe "mdb_env_set_mapsize" setMapSizeRaw :: Env -> CSize -> IO CInt
 foreign import ccall unsafe "mdb_env_set_maxdbs" setMaxDBs :: Env -> CUInt -> IO CInt
 foreign import ccall unsafe "mdb_env_set_maxreaders" setMaxReaders :: Env -> CUInt -> IO CInt
+foreign import ccall unsafe "mdb_env_info" envInfo :: Env -> Ptr EnvInfo -> IO CInt
+foreign import ccall unsafe "mdb_env_stat" envStat :: Env -> Ptr EnvStat -> IO CInt
 foreign import ccall unsafe "mdb_env_get_maxkeysize" maxKeySize :: Env -> IO CInt
 foreign import ccall safe "mdb_env_sync" syncRaw :: Env -> CInt -> IO CInt
 foreign import ccall safe "mdb_txn_begin" beginRaw :: Env -> Txn -> CUInt -> Ptr Txn -> IO CInt
@@ -49,7 +63,7 @@ check code = unless (code == 0) $ errorString code >>= peekCString >>= throwIO .
 isMapFull :: Error -> Bool
 isMapFull (Error code _) = code == #{const MDB_MAP_FULL}
 
-open :: FilePath -> Integer -> IO Env
+open :: FilePath -> Bytes -> IO Env
 open path bytes = mask_ $ do
  env <- alloca $ \out -> envCreate out >>= check >> peek out
  flip onException (close env) $ do
@@ -60,10 +74,68 @@ open path bytes = mask_ $ do
    envOpen env name (#{const MDB_NOSUBDIR} + #{const MDB_NOTLS}) 0o600 >>= check
   pure env
 
-setMapSize :: Env -> Integer -> IO ()
-setMapSize env bytes = do
+setMapSize :: Env -> Bytes -> IO ()
+setMapSize env (Bytes bytes) = do
  when (bytes <= 0 || bytes > toInteger (maxBound :: CSize)) $ fail "Append4: invalid LMDB map size"
  setMapSizeRaw env (fromInteger bytes) >>= check
+
+usage :: Env -> IO Usage
+usage env = allocaBytes #{size MDB_envinfo} $ \info -> allocaBytes #{size MDB_stat} $ \stat -> do
+ envInfo env info >>= check
+ envStat env stat >>= check
+ mapped <- #{peek MDB_envinfo, me_mapsize} info :: IO CSize
+ lastPage <- #{peek MDB_envinfo, me_last_pgno} info :: IO CSize
+ page <- #{peek MDB_stat, ms_psize} stat :: IO CUInt
+ pure (Usage (Bytes (toInteger mapped)) (Bytes ((toInteger lastPage+1)*toInteger page)))
+
+twice :: Bytes -> Bytes
+twice (Bytes bytes) = Bytes (2*bytes)
+roundMebibyte :: Bytes -> Bytes
+roundMebibyte (Bytes bytes) = Bytes ((bytes+1048575) `div` 1048576 * 1048576)
+within :: MapLimits -> Bytes -> Bytes
+within limits = min (ceilingMap limits) . max (initialMap limits)
+capacityFor :: MapLimits -> Bytes -> Bytes
+capacityFor limits = within limits . roundMebibyte . twice
+conversionCapacity :: MapLimits -> Bytes -> Bytes
+conversionCapacity limits = capacityFor limits . twice
+
+openSized :: FilePath -> MapLimits -> IO (Env,Bytes)
+openSized path limits = mask_ $ do
+ exists <- doesFileExist path
+ size <- Bytes <$> if exists then getFileSize path else pure 0
+ let current = within limits (roundMebibyte size)
+ env <- open path current
+ sized <- try $ flip onException (close env) $ do
+  Usage current used <- usage env
+  let capacity = capacityFor limits used
+  when (used > ceilingMap limits) $ fail "Append4: database exceeds configured LMDB capacity"
+  unless (capacity == current) $ setMapSize env capacity
+  mapped <$> usage env
+ case sized of
+  Right capacity -> pure (env,capacity)
+  Left err | mappedElsewhere err -> do
+   kept <- open path current
+   flip onException (close kept) $ (,) kept . mapped <$> usage kept
+  Left err -> throwIO err
+
+mappedElsewhere :: Error -> Bool
+#ifdef mingw32_HOST_OS
+mappedElsewhere (Error code _) = code == #{const ERROR_USER_MAPPED_FILE}
+#else
+mappedElsewhere _ = False
+#endif
+
+growOnFull :: Env -> TVar ReaderGate -> IORef Bytes -> Bytes -> IO a -> IO a
+growOnFull env readers capacity limit attempt = attempt `catch` \err -> do
+ old <- readIORef capacity
+ let next = min limit (twice old)
+ if not (isMapFull err) || next <= old then throwIO err else do
+  bracket_ (atomically $ modifyTVar' readers (\gate -> gate { resizing = True }))
+   (atomically $ modifyTVar' readers (\gate -> gate { resizing = False })) $ do
+    atomically $ readTVar readers >>= \gate -> unless (active gate == 0) retry
+    setMapSize env next
+    writeIORef capacity next
+  growOnFull env readers capacity limit attempt
 
 -- Only for an immutable backup or an externally locked, stopped store. NOLOCK
 -- avoids creating/changing lock files while a backup inventory is verified.
@@ -95,6 +167,14 @@ write env action = mask_ $ do
  result <- action txn `onException` abort txn
  commit txn
  pure result
+
+writeGrowing :: Env -> Bytes -> (Txn -> IO a) -> IO a
+writeGrowing env limit action = write env action `catch` \(err :: Error) -> do
+ current <- mapped <$> usage env
+ let next = min limit (twice current)
+ if not (isMapFull err) || next <= current then throwIO err else do
+  setMapSize env next
+  writeGrowing env limit action
 
 openDB :: Txn -> String -> IO DB
 openDB txn name = withCString name $ \key -> alloca $ \out -> do

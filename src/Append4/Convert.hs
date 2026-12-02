@@ -26,17 +26,17 @@ convert :: N.Options -> FilePath -> FilePath -> IO ()
 convert options source target = do
  exists<-doesFileExist target
  when exists(fail "Single-key migration target already exists")
- size<-getFileSize source
- let capacity=min(N.maximumMapBytes options)(max(N.initialMapBytes options)(size*64))
  bracket(L.openOffline source)L.close $ \old -> bracket(L.begin old True)L.abort $ \input -> do
+  used<-L.used<$>L.usage old
   let readRows name=F.existing False input name >>= \db -> F.scan input db "" Nothing Nothing maxBound
   roots<-concat <$> mapM readRows ["state","receipts","expiry"]
   let originals=[(T.decodeUtf8 k,v)|(k,v)<-roots]
   expected<-flattenRecords originals
   history<-mapM (parse . snd) =<< readRows "audit" :: IO [Old.Append]
   meta<-readRows "metadata"
-  bracket(L.open target capacity)L.close $ \new -> runInBoundThread $ do
-   L.write new $ \output -> do
+  let limits=N.limitsOf options
+  bracket(L.open target(L.conversionCapacity limits used))L.close $ \new -> runInBoundThread $ do
+   L.writeGrowing new(L.ceilingMap limits) $ \output -> do
     dbs<-N.Databases <$> S.open output "state" <*> S.open output "receipts" <*> S.open output "expiry" <*> S.open output "audit" <*> S.open output "metadata"
     archive<-S.open output "prior-history"
     let dbFor k | "receipts/" `T.isPrefixOf` k=N.receiptsDB dbs

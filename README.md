@@ -51,6 +51,10 @@ The chosen policy is persisted and a mismatched reopen is rejected. Explicit
 submit deduplication IDs remain until the store is replaced, even in CurrentOnly.
 
 The map starts at 16 MiB and grows up to a configurable 64 GiB default ceiling.
+Open sizes it to twice LMDB's used pages, never from the file size: Windows
+extends the file to the whole map, and such a file shrinks on read-write open.
+Conversions start at four times the source's used pages and replay their single
+write transaction after doubling a full map.
 Resizing waits for active readers and retries only prepared mutations, never
 application IO. The map reserves address space, not a Haskell heap of that size.
 Long-lived readers delay page reuse and resizing. A capacity failure rolls back
@@ -71,7 +75,8 @@ From a Sapiens checkout:
 
 The Lean checks cover commits without a clock, isolation, indexed ranges,
 deduplication across reopen, rollback, cancellation, concurrent authors, history,
-close/drain, failed commits, map growth without replaying application IO, page
+close/drain, failed commits, map growth without replaying application IO,
+used-page map sizing across reopen and conversion, page
 reuse for transient data, exclusive ownership and killed-writer recovery.
 The fixture's load mode reports elapsed time for 200 concurrent durable writes.
 
